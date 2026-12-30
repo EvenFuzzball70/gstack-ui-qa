@@ -203,11 +203,9 @@ function runLayer1Probes(browseBin) {
   };
 }
 
-function captureSnapshot(browseBin, measureRaw = false) {
-  const prunedRes = runBrowse(browseBin, ['snapshot', '-i', '-c']);
-  const prunedText = prunedRes.ok ? stripUntrustedEnvelope(prunedRes.stdout) : '';
-  const nodeCount = (prunedText.match(/@[ec]\d+/g) || []).length;
-
+function captureSnapshot(browseBin, measureRaw = false, capturePruned = () => runBrowse(browseBin, ['snapshot', '-i', '-c'])) {
+  // Every browse snapshot replaces its ref table. Measure raw size first,
+  // then leave the exact refs exposed to the caller as the active map.
   let rawChars = null;
   if (measureRaw) {
     const rawRes = runBrowse(browseBin, ['snapshot']);
@@ -215,6 +213,9 @@ function captureSnapshot(browseBin, measureRaw = false) {
       rawChars = stripUntrustedEnvelope(rawRes.stdout).length;
     }
   }
+  const prunedRes = capturePruned();
+  const prunedText = prunedRes.ok ? stripUntrustedEnvelope(prunedRes.stdout) : '';
+  const nodeCount = (prunedText.match(/@[ec]\d+/g) || []).length;
   return {
     ok: prunedRes.ok,
     text: prunedText,
@@ -225,15 +226,16 @@ function captureSnapshot(browseBin, measureRaw = false) {
   };
 }
 
-function captureScreenshot(browseBin, runId, stepIdx, { annotated = false, fullPage = false } = {}) {
+function captureScreenshot(browseBin, runId, stepIdx, { annotated = false, fullPage = false, compact = false } = {}) {
   const fileName = annotated ? `step-${String(stepIdx).padStart(2, '0')}-annotated.png` : `step-${String(stepIdx).padStart(2, '0')}.png`;
   const tmpOut = path.join(TMP_ROOT, runId, fileName);
   const finalOut = path.join(DATA_DIR, 'runs', runId, fileName);
 
   let res;
   if (annotated) {
-    // Also keeps hidden pruned AXTree stats while returning an annotated image with @e/@c labels
-    res = runBrowse(browseBin, ['snapshot', '-i', '-a', '-o', tmpOut]);
+    // Hybrid callers need one compact snapshot for both the text and labels.
+    // Vision-only callers still use the existing annotated screenshot path.
+    res = runBrowse(browseBin, ['snapshot', '-i', ...(compact ? ['-c'] : []), '-a', '-o', tmpOut]);
   } else {
     const shotArgs = fullPage ? ['screenshot', tmpOut] : ['screenshot', '--viewport', tmpOut];
     res = runBrowse(browseBin, shotArgs);
@@ -242,14 +244,37 @@ function captureScreenshot(browseBin, runId, stepIdx, { annotated = false, fullP
   let bytes = 0;
   let savedPath = null;
   if (fs.existsSync(tmpOut)) {
-    fs.copyFileSync(tmpOut, finalOut);
+    if (!compact || res.ok) {
+      fs.copyFileSync(tmpOut, finalOut);
+      bytes = fs.statSync(finalOut).size;
+      savedPath = finalOut;
+    }
     fs.unlinkSync(tmpOut);
-    bytes = fs.statSync(finalOut).size;
-    savedPath = finalOut;
+  }
+
+  // Browse appends an image-path line (and sometimes annotation diagnostics)
+  // to its tree. Do not count those lines as AX nodes. Match only this
+  // capture's exact path and terminal metadata, not arbitrary page text.
+  let snapshotText = '';
+  let annotationWarning = '';
+  if (annotated && compact) {
+    snapshotText = stripUntrustedEnvelope(res.stdout);
+    const marker = '\n\n[annotated screenshot: ' + tmpOut + ']';
+    const index = snapshotText.lastIndexOf(marker);
+    if (index >= 0) {
+      const suffix = snapshotText.slice(index + marker.length).trim();
+      if (!suffix || /^\[annotated: [^\n]*\]$/.test(suffix)) {
+        snapshotText = snapshotText.slice(0, index);
+        annotationWarning = suffix;
+      }
+    }
   }
 
   return {
     ok: Boolean(savedPath),
+    command_ok: res.ok,
+    snapshot_text: snapshotText,
+    annotation_warning: annotationWarning,
     path: savedPath,
     bytes,
     annotated,
@@ -524,8 +549,25 @@ function cmdStep(flags, multiArgs, positional) {
   }
 
   const probe = flags['no-probe'] ? null : runLayer1Probes(browseBin);
-  const snap = wantSnap ? captureSnapshot(browseBin, Boolean(flags['measure-raw'])) : null;
-  const shot = wantShot ? captureScreenshot(browseBin, runId, stepIdx, { annotated, fullPage: Boolean(flags['full-page']) }) : null;
+  const fullPage = Boolean(flags['full-page']);
+  let shot = null;
+  const combined = wantSnap && wantShot && annotated;
+  const snap = wantSnap ? captureSnapshot(browseBin, Boolean(flags['measure-raw']), combined ? () => {
+    // One invocation builds the text, annotation labels and active ref map.
+    // Two snapshots can disagree even with the same flags on a changing page.
+    shot = captureScreenshot(browseBin, runId, stepIdx, { annotated: true, fullPage, compact: true });
+    if (!shot.command_ok) {
+      // Do not expose a failed image with an uncertain ref map. Refresh the
+      // compact text/ref map alone instead, just as on an unannotated step.
+      shot = null;
+      return runBrowse(browseBin, ['snapshot', '-i', '-c']);
+    }
+    // The shared invocation's elapsed time is already counted in shot.ms.
+    return { ok: true, stdout: shot.snapshot_text, ms: 0 };
+  } : undefined) : null;
+  if (wantShot && !combined) {
+    shot = captureScreenshot(browseBin, runId, stepIdx, { annotated, fullPage });
+  }
 
   state.step_count = stepIdx + 1;
   saveRunState(state);
@@ -593,6 +635,7 @@ function cmdStep(flags, multiArgs, positional) {
     out.screenshot_path = shot.path;
     out.screenshot_bytes = shot.bytes;
     out.screenshot_annotated = shot.annotated;
+    if (shot.annotation_warning) out.screenshot_warning = shot.annotation_warning;
     out.read_file_hint = `Use read_file with Path="${shot.path}" and ImageOptions={"MediaResolution":"${resolution}"}`;
   }
 
